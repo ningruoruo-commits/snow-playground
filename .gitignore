@@ -1,0 +1,10 @@
+.dart_tool/
+.packages
+build/
+.flutter-plugins*
+.DS_Store
+.idea/
+.vscode/
+*.iml
+
+/pubspec.lock
