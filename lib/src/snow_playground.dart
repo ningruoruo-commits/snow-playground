@@ -1624,18 +1624,19 @@ class _SnowPainter extends CustomPainter {
     });
   }
 
-  // Soft, sculpted contours. The low-frequency bumps are visible even in a
-  // tiny snowball; the grain is kept extremely fine.
+  // Almost spherical snowballs with just a hint of natural powder along
+  // the outline. Keep the fine surface grain independent of the silhouette.
   Path _outline(Offset p, double r, double angle, {double flatten = 1}) {
     final pts = <Offset>[];
     for (var i = 0; i < 32; i++) {
       final a = i / 32 * math.pi * 2;
-      final rr = r *
+      final rr =
+          r *
           (1 +
-              .038 * math.sin(3 * a + angle + .6) +
-              .020 * math.sin(5 * a - angle * .8) +
-              .011 * math.cos(9 * a + angle * .5));
-      pts.add(p + Offset(math.cos(a) * rr * 1.035, math.sin(a) * rr * flatten));
+              .021 * math.sin(3 * a + angle + .6) +
+              .010 * math.sin(5 * a - angle * .8) +
+              .005 * math.cos(9 * a + angle * .5));
+      pts.add(p + Offset(math.cos(a) * rr, math.sin(a) * rr * flatten));
     }
     final path = Path()..moveTo(pts.first.dx, pts.first.dy);
     // Periodic Catmull-Rom spline, no straight polygon edges.
@@ -1656,7 +1657,7 @@ class _SnowPainter extends CustomPainter {
     Offset p,
     double r, {
     double angle = 0,
-    double flatten = .98,
+    double flatten = 1,
   }) {
     final path = _outline(p, r, angle, flatten: flatten);
     final rect = Rect.fromCircle(center: p, radius: r * 1.1);
@@ -2005,7 +2006,7 @@ class _SnowPainter extends CustomPainter {
                 )!
               : pile.radii[i],
           angle: i * .73 + pile.x * .005 + pile.rollAngle,
-          flatten: i == 0 ? .96 : 1.0,
+          flatten: i == 0 ? .99 : 1.0,
         );
       }
       if (visibleHead >= 1) {
