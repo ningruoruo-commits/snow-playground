@@ -639,13 +639,24 @@ class _SnowPlaygroundState extends State<SnowPlayground>
       if (!heavy) continue;
       final top = pile.top(_pileGround(pile));
       final dx = (point.dx - _pileX(pile)).abs();
-      final dropGap = _seat(pile).dy - point.dy;
-      // Size alone is not a collision. The heavy ball needs real room to
-      // fall before impact; a low, held release is a gentle stacking action.
-      if (dropGap < math.max(14.0, _radius * .75) ||
-          point.dy > top + _radius * .35 ||
-          dx > math.max(6, pile.radii.last * .65 + _radius * .25)) {
-        continue;
+      if (pile.radii.length >= 3) {
+        // A finished stack cannot accept a fourth section. A heavy ball whose
+        // downward path intersects the actual upper sphere must hit it even
+        // from a short height or a slightly off-centre release. Require an
+        // approach from above; a true sideways miss remains a miss.
+        final head = _headCenter(pile);
+        final reach = _radius + pile.radii.last;
+        if (dx >= reach - 1 || point.dy > head.dy - pile.radii.last * .25) {
+          continue;
+        }
+      } else {
+        final dropGap = _seat(pile).dy - point.dy;
+        // Two-ball stacks can still accept a gently placed third section.
+        if (dropGap < math.max(14.0, _radius * .75) ||
+            point.dy > top + _radius * .35 ||
+            dx > math.max(6, pile.radii.last * .65 + _radius * .25)) {
+          continue;
+        }
       }
       if (dx < nearest) {
         nearest = dx;
@@ -653,6 +664,18 @@ class _SnowPlaygroundState extends State<SnowPlayground>
       }
     }
     return best;
+  }
+
+  // Where an airborne heavy ball first touches the curved top of a
+  // complete stack. Keep the released x coordinate rather than snapping it
+  // into an unrealistically narrow central target.
+  Offset _heavyImpactSeat(_SnowPile pile, Offset from) {
+    if (pile.radii.length < 3) return _seat(pile);
+    final head = _headCenter(pile);
+    final reach = _radius + pile.radii.last;
+    final dx = from.dx - head.dx;
+    final touchY = head.dy - math.sqrt(math.max(0.0, reach * reach - dx * dx));
+    return Offset(from.dx, math.max(from.dy, touchY));
   }
 
   void _shatterBall(_SnowPile pile, int index) {
@@ -1071,7 +1094,7 @@ class _SnowPlaygroundState extends State<SnowPlayground>
       }
       final heavy = _onSnow ? null : _heavyStackAt(at);
       if (heavy != null) {
-        final seat = _seat(heavy);
+        final seat = _heavyImpactSeat(heavy, at);
         if (MediaQuery.disableAnimationsOf(context)) {
           _shatterStack(heavy);
           _cover.deposit(seat.dx, _radius, _size.width);

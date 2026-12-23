@@ -1,3 +1,7 @@
+# 1.0.1
+
+- Fix heavy snowball impacts against a complete three-ball stack: short and off-center drops hit the curved top correctly, while true misses and gentle third-ball placement remain unchanged.
+
 # 1.0.0
 
 - Initial standalone Flutter component and chat-layout integration.

@@ -154,4 +154,121 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     });
   }
+  for (final desktop in [false, true]) {
+    for (final contact in ['low', 'offset', 'miss']) {
+      testWidgets(
+        'full stack collision desktop=$desktop contact=$contact',
+        (t) async {
+          debugDefaultTargetPlatformOverride =
+              desktop ? TargetPlatform.macOS : TargetPlatform.iOS;
+          addTearDown(() => debugDefaultTargetPlatformOverride = null);
+          t.view.physicalSize =
+              desktop ? const Size(900, 740) : const Size(393, 852);
+          t.view.devicePixelRatio = 1;
+          addTearDown(t.view.resetPhysicalSize);
+          addTearDown(t.view.resetDevicePixelRatio);
+          await t.pumpWidget(const Demo());
+          await t.pump(const Duration(milliseconds: 350));
+          final field = find.byKey(const ValueKey('snow-field'));
+          final box = t.getRect(field), ground = box.bottom - 3;
+          Offset pos(double x, double h) => Offset(box.left + x, ground - h);
+          dynamic painter() => t
+              .widgetList<CustomPaint>(
+                find.descendant(of: field, matching: find.byType(CustomPaint)),
+              )
+              .firstWhere(
+                (w) => w.painter.runtimeType.toString() == '_SnowPainter',
+              )
+              .painter;
+          String state() => t
+              .widget<Semantics>(find.byKey(const ValueKey('snow-scene-state')))
+              .properties
+              .label!;
+          Future<TestGesture> start(double x) async {
+            final g = await t.startGesture(pos(x, 6));
+            if (!desktop) await t.pump(const Duration(milliseconds: 230));
+            return g;
+          }
+
+          Future<void> roll(double a, double b) async {
+            final g = await start(a);
+            final dx = (b - a).sign * 10;
+            for (var x = a + dx; dx > 0 ? x <= b : x >= b; x += dx) {
+              await g.moveTo(pos(x, 6));
+              await t.pump(const Duration(milliseconds: 16));
+            }
+            await g.up();
+            await t.pump(const Duration(milliseconds: 350));
+          }
+
+          await roll(20, 110);
+          await roll(240, 160);
+          final radius = desktop ? 24.0 : 19.0;
+          var lift = await t.startGesture(pos(160, radius));
+          await lift.moveTo(pos(160, 3 * radius - 3));
+          await lift.moveTo(pos(110, 3 * radius - 3));
+          await lift.up();
+          await t.pump(const Duration(milliseconds: 430));
+          expect(state(), contains('双球 1，三球 0'));
+          await roll(310, 160);
+          lift = await t.startGesture(pos(160, radius));
+          await lift.moveTo(pos(160, 5 * radius - 6));
+          await lift.moveTo(pos(110, 5 * radius - 6));
+          await lift.up();
+          await t.pump(const Duration(milliseconds: 430));
+          expect(state(), contains('双球 0，三球 1'));
+          final dynamic stack = (painter().piles as List).single;
+          final radii = List<double>.from(stack.radii);
+          final x = stack.x as double;
+          final headCenterHeight =
+              (radii[0] * 2 - 3) + (radii[1] * 2 - 3) + radii[2] - 1.2;
+          await t.pump(const Duration(seconds: 40));
+          final attack = await start(330);
+          for (var xx = 310.0; xx >= 235; xx -= 10) {
+            await attack.moveTo(pos(xx, 6));
+            await t.pump(const Duration(milliseconds: 16));
+          }
+          final ball = painter().radius as double;
+          expect(ball, greaterThanOrEqualTo(radius * .82));
+          final sum = radii.last + ball;
+          final offset = contact == 'low'
+              ? 0.0
+              : contact == 'offset'
+                  ? sum * .60
+                  : sum * 1.35;
+          final double h =
+              headCenterHeight + (contact == 'low' ? sum + 5 : sum + 10);
+          // Raise high enough to be clearly airborne, then release at a realistic height.
+          await attack.moveTo(pos(235, h + 25));
+          await attack.moveTo(pos(x + offset, h));
+          await t.pump(const Duration(milliseconds: 100));
+          expect(painter().drag, isNotNull);
+          final pre = (painter().cover as SnowCover).at(x, box.width);
+          await attack.up();
+          await t.pump();
+          await t.pump(const Duration(milliseconds: 450));
+          if (contact == 'miss') {
+            expect(
+              state(),
+              contains('三球 1'),
+              reason: 'a true miss must not crush the stack',
+            );
+          } else {
+            expect(
+              state(),
+              contains('双球 0，三球 0，独立雪球 0'),
+              reason: 'large ball strikes the actual three-ball stack',
+            );
+            expect(
+              (painter().cover as SnowCover).at(x, box.width),
+              greaterThan(pre + 3),
+            );
+          }
+          expect(t.takeException(), isNull);
+          await t.pumpWidget(const SizedBox());
+          debugDefaultTargetPlatformOverride = null;
+        },
+      );
+    }
+  }
 }

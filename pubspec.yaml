@@ -1,6 +1,6 @@
 name: snow_playground
 description: Interactive snow and snowman effects for Flutter chat composers and other input surfaces.
-version: 1.0.0
+version: 1.0.1
 homepage: https://github.com/ningruoruo-commits/snow-playground
 repository: https://github.com/ningruoruo-commits/snow-playground
 environment:
