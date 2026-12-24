@@ -8,7 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:snow_playground/snow_playground.dart';
 
-import '../example/lib/main.dart' show Demo;
+import '../example/lib/demo.dart' show Demo;
 
 void main() {
   for (final desktop in [true, false]) {

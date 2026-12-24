@@ -18,6 +18,7 @@ class SnowChatLayout extends StatefulWidget {
     this.dark,
     this.onClose,
     this.bottomClearance,
+    this.preserveOnClose = false,
   });
 
   final bool enabled;
@@ -38,6 +39,9 @@ class SnowChatLayout extends StatefulWidget {
 
   /// Override the resting clearance, not the size of the history viewport.
   final double? bottomClearance;
+
+  /// Keep geometry when toggling the overlay off. The host owns persistence.
+  final bool preserveOnClose;
 
   @override
   State<SnowChatLayout> createState() => _SnowChatLayoutState();
@@ -65,7 +69,7 @@ class _SnowChatLayoutState extends State<SnowChatLayout> {
       if (widget.enabled) {
         _scene.open = true;
       } else {
-        _scene.close();
+        _scene.close(preserve: widget.preserveOnClose);
       }
     }
   }

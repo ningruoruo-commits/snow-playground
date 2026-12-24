@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart' show rootBundle;
 
 /// A seasonal, local-only canvas. It owns no chat input or network state.
 class SnowPlayground extends StatefulWidget {
@@ -16,7 +17,14 @@ class SnowPlayground extends StatefulWidget {
     this.dark,
     this.scene,
     this.overlay = false,
+    this.clawdCue,
+    this.clawdStack = false,
   });
+
+  /// One newly issued action from the host. No action is replayed
+  /// when the snow scene opens or when the message history is rebuilt.
+  final String? clawdCue;
+  final bool clawdStack;
   final bool overlay;
   final SnowConversationScene? scene;
   final ValueNotifier<Offset?>? pointer;
@@ -28,7 +36,12 @@ class SnowPlayground extends StatefulWidget {
 }
 
 class _SnowPile {
-  _SnowPile(this.x, this.radii, {this.support = 0});
+  _SnowPile(this.x, this.radii, {this.support = 0, String? id, this.name})
+      : id = id ??
+            '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-${_nextId++}';
+  static int _nextId = 0;
+  final String id;
+  String? name;
   double support;
   double x;
   final List<double> radii;
@@ -41,10 +54,60 @@ class _SnowPile {
   double velocity = 0, rollAngle = 0;
   int landedAt = -1000;
   static const settleMs = 285;
+  int landingDuration = settleMs;
   Offset? landingFrom;
   double? landingRadiusFrom;
   int get widestIndex => radii.indexOf(radii.reduce(math.max));
   double get widest => radii[widestIndex];
+}
+
+/// A short-lived helper, attached to actual snow objects rather than a
+/// separate decorative runway. The user's gestures always take priority.
+class _SnowClawdJob {
+  _SnowClawdJob({
+    required this.start,
+    required this.end,
+    required this.direction,
+    this.ball,
+    this.stackTarget,
+    this.digTarget,
+    this.commandId,
+    this.kind = '堆雪人',
+    this.specialTarget,
+    this.newName,
+  })  : x = start - direction * 45,
+        facing = direction;
+  final double start, end, direction;
+  final _SnowPile? stackTarget, digTarget, specialTarget;
+  final String? newName;
+  String kind;
+  _SnowImpact? throwing;
+  Offset? carryOrigin, carryPos;
+  double carryTime = 0;
+  double? carrySeat, carryFit;
+  bool carrying = false;
+  String? commandId;
+  _SnowPile? ball;
+  double x, time = 0, finishTime = 0;
+  double facing;
+  double? exitX;
+  double digTime = 0, digRate = 0;
+  bool rolling = false, finished = false, remote = false;
+  double get linger =>
+      remote ? 25.0 : (digTarget != null || stackTarget != null ? 4.0 : 1.65);
+}
+
+/// Decode the intentionally short, model-controlled status (or existing
+/// snowball pose). Never parse the user's words as an instruction to the pet.
+bool? snowClawdAction(String? status, String? pose) {
+  final value = (status ?? '').trim();
+  if (RegExp(r'不(?:想|要|再)?(?:堆|推|滚)|别(?:堆|推|滚)|堆完|堆好了').hasMatch(value)) {
+    return null;
+  }
+  if (RegExp(r'堆(?:小)?雪人|搭(?:小)?雪人|叠雪球').hasMatch(value)) return true;
+  if (RegExp(r'[推滚团捏](?:小)?雪球|雪球(?:推|滚)').hasMatch(value) || pose == 'snowball')
+    return false;
+  return null;
 }
 
 /// Local snow depth: rolling removes snow only from the swept track;
@@ -55,8 +118,36 @@ double _bankScale(double x) =>
     math.sin(x * .043 + 2) * .55 +
     math.sin(x * .103) * .22;
 
+double _snowCornerDrop(double x, double width) {
+  final radius = math.min(25.0, width / 4);
+  final distance = math.min(x, width - x).clamp(0.0, radius);
+  final dx = radius - distance;
+  return radius - math.sqrt(math.max(0.0, radius * radius - dx * dx));
+}
+
+double _snowTerrainY(
+  SnowCover cover,
+  List<_SnowPile> piles,
+  double x,
+  double width,
+  double ground,
+) {
+  final xx = x.clamp(0.0, width).toDouble();
+  double mound = 0;
+  for (final p in piles) {
+    final d = (xx - p.x).abs() / math.max(10, p.radii.first * 1.8);
+    if (d < 1) mound = math.max(mound, (1 - d * d) * p.radii.first * .24);
+  }
+  final bank = cover.visibleDepthAt(xx, width) * _bankScale(xx) + mound * .7;
+  final capWidth = (14.0 + bank * .35).clamp(14.0, 34.0);
+  final u = (math.min(xx, width - xx) / capWidth).clamp(0.0, 1.0);
+  final edge = math.sqrt(1 - math.pow(1 - u, 2));
+  final tip = math.min(2.5, bank * .18);
+  return ground + .8 + _snowCornerDrop(xx, width) - tip - (bank - tip) * edge;
+}
+
 class SnowCover {
-  // Prevent a snow bank from
+  // Simulation limits: prevent a snow bank from
   // covering the composer indefinitely while leaving continued accumulation.
   static const naturalMax = 11.5;
   static const middleMax = 5.0;
@@ -227,25 +318,215 @@ class SnowCover {
     }
   }
 
+  void excavate(double center, double radius, double width, double amount) {
+    if (width <= 0) return;
+    final reach = radius + 17;
+    for (var i = 0; i < _depth.length; i++) {
+      final x = i / (_depth.length - 1) * width;
+      final distance = (x - center).abs();
+      if (distance >= reach) continue;
+      final taper = ((reach - distance) / 9).clamp(0.0, 1.0);
+      _depth[i] = math.max(.05, _depth[i] - amount * taper);
+    }
+  }
+
   void reset() => _depth.fillRange(0, _depth.length, 1);
 }
 
-/// In-memory, per-chat scene. It is independent of messages and is never
-/// uploaded or persisted to the chat server.
+/// Per-chat snow simulation. The host may save or restore the geometry locally.
+/// This component never transmits scene or conversation data.
 class SnowConversationScene {
   bool open = false;
   final SnowCover _cover = SnowCover();
   final List<_SnowPile> _piles = [];
+  final Set<String> _clawdSeen = {};
   double _width = 0;
   DateTime? _pausedAt;
+  bool editing = false;
+  bool remoteReady = false;
+  bool restored = false;
+  final List<SnowPetCommand> _commands = [];
+  final Map<String, String> receipts = {};
 
-  void close() {
+  Map<String, dynamic>? snapshot() {
+    if (_width <= 0 || editing) return null;
+    return {
+      'version': 2,
+      'width': _width,
+      'captured_at': DateTime.now().millisecondsSinceEpoch,
+      'depth': _cover._depth.map((d) => (d * 1000).round() / 1000).toList(),
+      'piles': [
+        for (final p in _piles)
+          {
+            'id': p.id,
+            if (p.name != null) 'name': p.name,
+            'x': (p.x / _width).clamp(0.0, 1.0),
+            'radii': List<double>.of(p.radii),
+            'support': p.support,
+            'buried': ((_cover.visibleDepthAt(p.x, _width) * _bankScale(p.x) -
+                        p.support) /
+                    (p.radii.fold<double>(0, (a, b) => a + 2 * b) -
+                        (p.radii.length - 1) * 3))
+                .clamp(0.0, 1.0),
+          },
+      ],
+    };
+  }
+
+  void restore(Map<String, dynamic> data) {
+    final width = (data['width'] as num).toDouble();
+    final depth =
+        (data['depth'] as List).map((v) => (v as num).toDouble()).toList();
+    if (!width.isFinite ||
+        width <= 0 ||
+        depth.length != 96 ||
+        depth.any((x) => !x.isFinite || x < 0 || x > SnowCover.impactMax)) {
+      throw const FormatException('Invalid snow scene');
+    }
+    final entries = <_SnowPile>[];
+    for (final raw in data['piles'] as List) {
+      final p = Map<String, dynamic>.from(raw as Map);
+      final x = (p['x'] as num).toDouble();
+      final r = (p['radii'] as List).map((v) => (v as num).toDouble()).toList();
+      final id = p['id'] as String;
+      final support = (p['support'] as num).toDouble();
+      if (id.isEmpty ||
+          !x.isFinite ||
+          x < 0 ||
+          x > 1 ||
+          !support.isFinite ||
+          support < 0 ||
+          r.isEmpty ||
+          r.length > 3 ||
+          r.any((v) => !v.isFinite || v < 3 || v > 40)) {
+        throw const FormatException('Invalid snow pile');
+      }
+      entries.add(
+        _SnowPile(
+          width * x,
+          r,
+          support: support,
+          id: id,
+          name: p['name'] is String ? p['name'] as String : null,
+        ),
+      );
+    }
+    _width = width;
+    _cover._depth.setAll(0, depth);
+    _piles
+      ..clear()
+      ..addAll(entries);
+  }
+
+  /// Queue an explicit action. The result is recorded in [receipts] after
+  /// the real animation and geometry change, not when the command is queued.
+  /// The host can use this method from buttons or its own AI tool adapter.
+  String play(SnowAction action, {String? target, String? name}) {
+    final id =
+        'local-${DateTime.now().microsecondsSinceEpoch}-${_nextCommand++}';
+    remoteReady = true;
+    acceptCommands([
+      {'id': id, 'action': action.wireName, 'target': target, 'name': name},
+    ]);
+    return id;
+  }
+
+  static int _nextCommand = 0;
+
+  /// Queue/receipt metadata can be persisted by the host independently of
+  /// geometry. Restore only commands that do not already have receipts.
+  Map<String, dynamic> commandState() => {
+        'commands': [
+          for (final command in _commands)
+            {
+              'id': command.id,
+              'action': command.action,
+              'target': command.target,
+              'name': command.name
+            },
+        ],
+        'receipts': Map<String, String>.of(receipts),
+      };
+
+  void restoreCommandState(Map<String, dynamic> data) {
+    final raw = data['receipts'];
+    if (raw is Map) {
+      for (final entry in raw.entries) {
+        if (entry.key is String &&
+            const {'done', 'blocked', 'missing', 'cancelled'}
+                .contains(entry.value)) {
+          receipts[entry.key as String] = entry.value as String;
+        }
+      }
+    }
+    final pending = data['commands'];
+    if (pending is List) acceptCommands(pending);
+  }
+
+  /// Inspect stable geometry for UI or model tools. Unlike [snapshot], this
+  /// stays available during an animation; callers must not persist it mid-edit.
+  Map<String, dynamic> look() => {
+        'editing': editing,
+        'scene': snapshot(),
+        'pending': [for (final command in _commands) command.id],
+        'receipts': Map<String, String>.of(receipts),
+      };
+
+  void acceptCommands(List raw) {
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final id = item['id'];
+      final action = item['action'];
+      if (id is! String ||
+          receipts.containsKey(id) ||
+          _commands.any((c) => c.id == id) ||
+          (!const {'堆雪人', '刨雪人', '打雪仗', '搞破坏', '挨着堆', '起名'}.contains(action)))
+        continue;
+      remoteReady = true;
+      _commands.add(
+        SnowPetCommand(
+          id,
+          action as String,
+          item['target'] is String ? item['target'] as String : null,
+          item['name'] is String ? item['name'] as String : null,
+        ),
+      );
+    }
+  }
+
+  void close({bool preserve = false}) {
     open = false;
+    if (preserve) return;
+    for (final command in _commands) {
+      receipts[command.id] = 'cancelled';
+    }
+    _commands.clear();
+    remoteReady = false;
     _cover.reset();
     _piles.clear();
+    _clawdSeen.clear();
     _width = 0;
     _pausedAt = null;
   }
+}
+
+/// Explicit playground actions; never inferred from chat text.
+enum SnowAction {
+  build('堆雪人'),
+  dig('刨雪人'),
+  throwSnowball('打雪仗'),
+  smash('搞破坏'),
+  buildBeside('挨着堆'),
+  name('起名');
+
+  const SnowAction(this.wireName);
+  final String wireName;
+}
+
+class SnowPetCommand {
+  const SnowPetCommand(this.id, this.action, this.target, this.name);
+  final String id, action;
+  final String? target, name;
 }
 
 /// Keep snow scenes for the current logged-in session across chat navigation.
@@ -292,7 +573,808 @@ class _SnowPlaygroundState extends State<SnowPlayground>
   Offset? _touchOrigin;
   bool _touchRollReady = false, _touchBrush = false;
 
+  late final Set<String> _clawdSeen = widget.scene?._clawdSeen ?? <String>{};
+  _SnowClawdJob? _clawdJob;
+  bool _clawdPending = false;
+  final _clawdFrames = <ui.Image>[];
+  final _digFrames = <ui.Image>[];
+  final _loadingClawdAssets = <String>{};
+  bool _walkLoadFailed = false;
+
+  // Reuse the exact runway art; walking and shovelling use separate poses.
+  Future<void> _loadClawdFrames({bool dig = false}) async {
+    final pose = dig ? 'sweep' : 'walk';
+    final target = dig ? _digFrames : _clawdFrames;
+    if (target.isNotEmpty || !_loadingClawdAssets.add(pose)) return;
+    if (!dig) _walkLoadFailed = false;
+    ui.Codec? codec;
+    final frames = <ui.Image>[];
+    try {
+      final data = await rootBundle
+          .load('packages/snow_playground/assets/clawd_runway/$pose.webp');
+      codec = await ui.instantiateImageCodec(
+        data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+      );
+      for (var i = 0; i < math.min(dig ? 12 : 6, codec.frameCount); i++) {
+        frames.add((await codec.getNextFrame()).image);
+      }
+    } catch (_) {
+      if (frames.isEmpty) {
+        try {
+          final data = await rootBundle
+              .load('packages/snow_playground/assets/clawd_runway/$pose.png');
+          final fallback = await ui.instantiateImageCodec(
+            data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+          );
+          try {
+            frames.add((await fallback.getNextFrame()).image);
+          } finally {
+            fallback.dispose();
+          }
+        } catch (_) {}
+      }
+    } finally {
+      codec?.dispose();
+      _loadingClawdAssets.remove(pose);
+      if (!dig && frames.isEmpty) _walkLoadFailed = true;
+      if (mounted && frames.isNotEmpty) {
+        setState(() => target.addAll(frames));
+      } else {
+        for (final frame in frames) {
+          frame.dispose();
+        }
+      }
+    }
+  }
+
+  void _finishCommand(_SnowClawdJob? job, String result) {
+    final id = job?.commandId;
+    final scene = widget.scene;
+    if (id == null || scene == null) return;
+    scene.receipts[id] = result;
+    scene._commands.removeWhere((c) => c.id == id);
+    job!.commandId = null;
+  }
+
+  void _cancelClawd() {
+    _restoreCarriedBall(_clawdJob);
+    _finishCommand(_clawdJob, 'cancelled');
+    _clawdPending = false;
+    _clawdJob = null; // The actual partly rolled ball remains in the scene.
+  }
+
+  @override
+  void didUpdateWidget(covariant SnowPlayground oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.clawdCue != null &&
+        widget.clawdCue != oldWidget.clawdCue &&
+        _clawdSeen.add(widget.clawdCue!)) {
+      if (_clawdSeen.length > 128) _clawdSeen.remove(_clawdSeen.first);
+      // Coalesce repeated host updates; never interrupt a held ball.
+      if (_down == null && _drag == null) {
+        if (widget.scene?.remoteReady != true) _clawdPending = true;
+        unawaited(_loadClawdFrames());
+      }
+    }
+  }
+
+  _SnowClawdJob? _chooseClawdJob({
+    bool? stack,
+    _SnowPile? onlyTarget,
+    bool preferLoose = true,
+    bool allowShort = false,
+  }) {
+    final wantsStack = stack ?? widget.clawdStack;
+    if (_size.width < 120 || _maxRadius < 8) return null;
+    final r = math.min(15.0, _maxRadius);
+    final piles = List<_SnowPile>.of(_piles);
+    // Only choose a corridor long enough to leave the surrounding snowmen
+    // untouched. Prefer a clear route ending alongside an unfinished stack.
+    _SnowClawdJob? best;
+    double bestScore = -1e9;
+    for (final dir in [1.0, -1.0]) {
+      for (double start = 45; start < _size.width - 45; start += 5) {
+        final normalLength = math.min(86.0, _size.width * .27);
+        for (final length in [
+          normalLength,
+          if (onlyTarget != null || allowShort) math.min(normalLength, 55.0),
+          if (onlyTarget != null || allowShort) math.min(normalLength, 38.0),
+        ]) {
+          final end = start + dir * length;
+          if (end < r + 8 || end > _size.width - r - 8) continue;
+          final a = math.min(start, end), b = math.max(start, end);
+          if (piles.any(
+            (p) => p.x + p.widest + r + 4 > a && p.x - p.widest - r - 4 < b,
+          )) continue;
+          final available = _cover.at(start, _size.width) +
+              _cover.at((start + end) / 2, _size.width) +
+              _cover.at(end, _size.width);
+          if (available < .25) continue;
+          _SnowPile? target;
+          double distance = 9999;
+          if (wantsStack) {
+            for (final p in piles) {
+              if ((onlyTarget != null && p != onlyTarget) ||
+                  p.radii.length >= 3 ||
+                  (p.x - end) * dir <= 0) continue;
+              final d = (p.x - end).abs();
+              if (d < distance &&
+                  d < 65 &&
+                  piles.every((q) => q == p || (q.x - end) * (q.x - p.x) > 0)) {
+                final room = (p.top(_pileGround(p)) + 2) / 2;
+                if (room >= p.radii.last * .82) {
+                  target = p;
+                  distance = d;
+                }
+              }
+            }
+          }
+          if (onlyTarget != null && target == null) continue;
+          final score = available -
+              (start - _size.width * .48).abs() * .008 +
+              (target == null ? 0 : 100 - distance * .2) +
+              length * .01;
+          if (score > bestScore) {
+            bestScore = score;
+            best = _SnowClawdJob(
+              start: start,
+              end: end,
+              direction: dir,
+              stackTarget: target,
+            );
+          }
+        }
+      }
+    }
+    // When asked to push, prefer a real loose ball already on the snow if
+    // there is room ahead. It stays the same draggable object afterwards.
+    if (!wantsStack && preferLoose) {
+      for (final p in piles) {
+        if (p.radii.length != 1 || p.velocity.abs() > 10) continue;
+        for (final dir in [1.0, -1.0]) {
+          final end = p.x + dir * 60;
+          final r = math.max(p.radii.first, 15.0);
+          if (end < r + 8 || end > _size.width - r - 8) continue;
+          final a = math.min(p.x, end), b = math.max(p.x, end);
+          if (piles.any(
+            (q) =>
+                q != p &&
+                q.x + q.widest + r + 4 > a &&
+                q.x - q.widest - r - 4 < b,
+          )) continue;
+          return _SnowClawdJob(start: p.x, end: end, direction: dir, ball: p);
+        }
+      }
+    }
+    return best;
+  }
+
+  _SnowClawdJob? _besideJob(_SnowPile anchor, double? fromX) {
+    final r = math.min(15.0, _maxRadius);
+    _SnowClawdJob? best;
+    double bestCost = double.infinity;
+    for (final dir in [1.0, -1.0]) {
+      final end = anchor.x - dir * (anchor.widest + r + 4);
+      final start = end - dir * math.min(62.0, _size.width * .20);
+      if (math.min(start, end) < r + 10 ||
+          math.max(start, end) > _size.width - r - 10) continue;
+      final a = math.min(start, end), b = math.max(start, end);
+      if (_piles.any(
+        (p) => p.x + p.widest + r + 3 > a && p.x - p.widest - r - 3 < b,
+      )) continue;
+      if (_cover.at(start, _size.width) + _cover.at(end, _size.width) < .25)
+        continue;
+      // Leave enough untouched powder outside the first rolling track to
+      // build a second ball, particularly near the edge of a narrow phone.
+      double clearance = dir > 0 ? end : _size.width - end;
+      for (final p in _piles) {
+        if (p == anchor || (end - p.x) * dir <= 0) continue;
+        clearance = math.min(clearance, (end - p.x).abs() - p.widest);
+      }
+      final cost = -clearance * 2 +
+          (start - (fromX ?? (dir > 0 ? 0 : _size.width))).abs() * .1;
+      if (cost < bestCost) {
+        bestCost = cost;
+        best = _SnowClawdJob(
+          start: start,
+          end: end,
+          direction: dir,
+          kind: '挨着堆',
+          specialTarget: anchor,
+        );
+      }
+    }
+    return best;
+  }
+
+  // When a direct rolling corridor is blocked, make a real ball elsewhere
+  // and carry it above the crowded snowmen. No old pile changes position.
+  _SnowClawdJob? _stackOrCarry(_SnowPile target) {
+    if (!_piles.contains(target) ||
+        target.radii.length >= 3 ||
+        (target.top(_pileGround(target)) + 2) / 2 < 4) return null;
+    final direct = _chooseClawdJob(stack: true, onlyTarget: target);
+    if (direct != null) return direct;
+    final source = _chooseClawdJob(
+      stack: false,
+      preferLoose: false,
+      allowShort: true,
+    );
+    if (source == null) return null;
+    return _SnowClawdJob(
+      start: source.start,
+      end: source.end,
+      direction: source.direction,
+      stackTarget: target,
+      kind: '搬上堆',
+    );
+  }
+
+  bool _freeSeat(double x, double radius, {_SnowPile? except}) =>
+      x >= radius + 5 &&
+      x <= _size.width - radius - 5 &&
+      _piles.every(
+        (p) => p == except || (p.x - x).abs() >= p.widest + radius + 2,
+      );
+
+  _SnowClawdJob? _besideOrCarry(_SnowPile anchor, double? fromX) {
+    final direct = _besideJob(anchor, fromX);
+    if (direct != null) return direct;
+    final source = _chooseClawdJob(
+      stack: false,
+      preferLoose: false,
+      allowShort: true,
+    );
+    if (source == null) return null;
+    for (double r = math.min(15.0, anchor.widest); r >= 7; r -= 1) {
+      for (final dir in [1.0, -1.0]) {
+        final seat = anchor.x + dir * (anchor.widest + r + 2.5);
+        if (!_freeSeat(seat, r)) continue;
+        final job = _SnowClawdJob(
+          start: source.start,
+          end: source.end,
+          direction: source.direction,
+          specialTarget: anchor,
+          kind: '搬过去挨着堆',
+        );
+        job.carrySeat = seat;
+        job.carryFit = r;
+        return job;
+      }
+    }
+    return null;
+  }
+
+  void _beginCarry(_SnowClawdJob job, _SnowPile ball) {
+    job.carryOrigin = Offset(ball.x, _pileGround(ball) - ball.radii.first);
+    job.carryPos = job.carryOrigin;
+    job.carrying = true;
+    job.carryTime = 0;
+    _piles.remove(ball);
+  }
+
+  void _restoreCarriedBall(_SnowClawdJob? job) {
+    if (job == null || !job.carrying || job.ball == null) return;
+    final ball = job.ball!;
+    final r = ball.radii.first;
+    // Return the partly moved material to the original clean rolling strip.
+    // If the user has just occupied it, preserve it as powder instead.
+    if (_freeSeat(ball.x, r, except: ball)) {
+      ball.support = _newSupport(ball.x, r);
+      ball.velocity = 0;
+      _piles.add(ball);
+    } else {
+      _cover.deposit(ball.x, r, _size.width);
+    }
+    job.carrying = false;
+    job.carryPos = null;
+  }
+
+  Offset _carriedPoint(_SnowClawdJob job, double x) {
+    final r = job.ball!.radii.first;
+    final cx = (x + job.facing * 12).clamp(r, _size.width - r).toDouble();
+    final base =
+        _snowTerrainY(_cover, _piles, x, _size.width, _ground) - 28 - r;
+    double y = base;
+    for (final p in _piles) {
+      final d = (p.x - cx).abs();
+      final reach = p.widest + r + 8;
+      final weight = (1 - (d - reach) / 45).clamp(0.0, 1.0);
+      if (weight <= 0) continue;
+      final clearance = p.top(_pileGround(p)) - r - 7;
+      y = math.min(
+        y,
+        base +
+            (math.min(base, clearance) - base) *
+                Curves.easeInOut.transform(weight),
+      );
+    }
+    return Offset(cx, y);
+  }
+
+  bool _continueCarry(_SnowClawdJob job, double dt) {
+    final ball = job.ball!;
+    final target = job.stackTarget;
+    final anchor = job.specialTarget;
+    if ((target != null && !_piles.contains(target)) ||
+        (anchor != null && !_piles.contains(anchor))) {
+      _restoreCarriedBall(job);
+      _finishCommand(job, 'missing');
+      job.finished = true;
+      return true;
+    }
+    final seat = target?.x ?? job.carrySeat!;
+    final r = ball.radii.first;
+    job.carryTime += dt;
+    if (job.carryTime < .85) {
+      final desired = _carriedPoint(job, job.x);
+      job.carryPos = Offset.lerp(
+        job.carryOrigin,
+        desired,
+        Curves.easeInOut.transform(job.carryTime / .85),
+      )!;
+      return false;
+    }
+    // Approach the destination from the nearest side of the travelling crab.
+    final side = (seat - job.carryOrigin!.dx).sign;
+    final contact = (seat -
+            (side == 0 ? job.direction : side) *
+                ((target?.widest ?? job.carryFit ?? r) + 12))
+        .clamp(16.0, _size.width - 16)
+        .toDouble();
+    final arrived = _walkClawd(job, contact, dt);
+    final desired = _carriedPoint(job, job.x);
+    job.carryPos = Offset.lerp(job.carryPos, desired, math.min(1, dt * 14))!;
+    if (!arrived) return false;
+    // Re-check the physical fit immediately before committing the placement.
+    final origin = job.carryPos!;
+    if (target != null) {
+      final room = (target.top(_pileGround(target)) + 2) / 2;
+      double? fitted;
+      if (target.radii.length < 3)
+        fitted = math.min(
+          room,
+          r.clamp(target.radii.last * .82, target.radii.last),
+        );
+      if (fitted == null || fitted < 4) {
+        _restoreCarriedBall(job);
+        _finishCommand(job, 'blocked');
+        job.finished = true;
+        return true;
+      }
+      target.landingFrom = origin;
+      target.landingRadiusFrom = r;
+      target.landedAt = _elapsed;
+      target.landingDuration = 1200;
+      target.radii.add(fitted);
+      job.carrying = false;
+      job.carryPos = null;
+      job.finished = true;
+      _finishCommand(job, 'done');
+      return true;
+    }
+    final fitted = math.min(r, job.carryFit ?? r);
+    if (!_freeSeat(seat, fitted)) {
+      _restoreCarriedBall(job);
+      _finishCommand(job, 'blocked');
+      job.finished = true;
+      return true;
+    }
+    ball.x = seat;
+    ball.radii[0] = fitted;
+    ball.support = _newSupport(seat, fitted);
+    ball.landedAt = _elapsed;
+    ball.landingDuration = 1200;
+    ball.landingFrom = origin;
+    ball.landingRadiusFrom = r;
+    _piles.add(ball);
+    job.carrying = false;
+    job.carryPos = null;
+    // Build the second ball using another real rolling/carrying trip.
+    final next = _stackOrCarry(ball);
+    if (next == null) {
+      job.finished = true;
+      _finishCommand(job, 'blocked');
+      return true;
+    }
+    next.remote = true;
+    next.x = job.x;
+    next.facing = job.facing;
+    next.commandId = job.commandId;
+    job.commandId = null;
+    _clawdJob = next;
+    return true;
+  }
+
+  bool _throwSnowball(_SnowClawdJob job, _SnowPile ball) {
+    // Aim only at an unoccupied stretch of real snow, never the named
+    // snowmen. It is an ordinary game snowball and deposits real powder.
+    final r = ball.radii.first;
+    final from = Offset(ball.x, _pileGround(ball) - r);
+    double? landing;
+    for (final dir in [job.direction, -job.direction]) {
+      for (final distance in [105.0, 85.0, 65.0, 45.0]) {
+        final x = ball.x + dir * distance;
+        if (x < r + 7 || x > _size.width - r - 7) continue;
+        if (_piles.any((p) => p != ball && (p.x - x).abs() < p.widest + r + 9))
+          continue;
+        landing = x;
+        break;
+      }
+      if (landing != null) break;
+    }
+    if (landing == null) return false;
+    _piles.remove(ball);
+    job.facing = (landing - ball.x).sign;
+    final end = Offset(landing, _ground - _newSupport(landing, r) - r);
+    final impact = _SnowImpact(
+      from,
+      end,
+      r,
+      ball.rollAngle,
+      _elapsed,
+      1100,
+      arcHeight: 48,
+    );
+    job.throwing = impact;
+    _impacts.add(impact);
+    return true;
+  }
+
+  _SnowClawdJob? _nextRemoteJob({double? fromX}) {
+    final scene = widget.scene;
+    if (scene == null ||
+        !scene.remoteReady ||
+        scene._commands.isEmpty ||
+        _size.width < 120) return null;
+    final command = scene._commands.first;
+    final target = _piles.where((p) => p.id == command.target).firstOrNull;
+    if (command.target != null && target == null) {
+      scene.receipts[command.id] = 'missing';
+      scene._commands.removeAt(0);
+      return null;
+    }
+    _SnowClawdJob? job;
+    if (command.action == '刨雪人' && target != null) {
+      final dir =
+          (fromX ?? (target.x < _size.width / 2 ? 0.0 : _size.width)) < target.x
+              ? 1.0
+              : -1.0;
+      job = _SnowClawdJob(
+        start: target.x,
+        end: target.x,
+        direction: dir,
+        digTarget: target,
+        commandId: command.id,
+      );
+    } else if (command.action == '堆雪人') {
+      if (target == null || target.radii.length < 3) {
+        job = target == null
+            ? _chooseClawdJob(stack: true)
+            : _stackOrCarry(target);
+      }
+    } else if (command.action == '打雪仗') {
+      job = _chooseClawdJob(stack: false, preferLoose: false);
+      job?.kind = '打雪仗';
+    } else if (command.action == '挨着堆' &&
+        target != null &&
+        target.radii.length >= 2) {
+      job = _besideOrCarry(target, fromX);
+    } else if ((command.action == '搞破坏' || command.action == '起名') &&
+        target != null &&
+        target.radii.length >= 2) {
+      final n = command.name?.trim();
+      final validName = n != null &&
+          n.isNotEmpty &&
+          n.runes.length <= 12 &&
+          !n.contains(RegExp(r'[\x00-\x1f]'));
+      if ((command.action == '搞破坏' && target.name == null) ||
+          (command.action == '起名' && validName)) {
+        final dir =
+            (fromX ?? (target.x < _size.width / 2 ? 0.0 : _size.width)) <
+                    target.x
+                ? 1.0
+                : -1.0;
+        job = _SnowClawdJob(
+          start: target.x,
+          end: target.x,
+          direction: dir,
+          kind: command.action,
+          specialTarget: target,
+          newName: n,
+        );
+      }
+    }
+    if (job == null) {
+      scene.receipts[command.id] = 'blocked';
+      scene._commands.removeAt(0);
+    } else {
+      job.remote = true;
+      job.commandId = command.id;
+      job.x = fromX ?? (job.direction > 0 ? -36.0 : _size.width + 36.0);
+      job.facing = job.direction;
+      unawaited(_loadClawdFrames());
+      if (job.digTarget != null || job.kind == '搞破坏')
+        unawaited(_loadClawdFrames(dig: true));
+    }
+    return job;
+  }
+
+  double _clawdSlope(double x, double direction) {
+    final before = _snowTerrainY(
+      _cover,
+      _piles,
+      x - direction * 9,
+      _size.width,
+      _ground,
+    );
+    final after = _snowTerrainY(
+      _cover,
+      _piles,
+      x + direction * 9,
+      _size.width,
+      _ground,
+    );
+    return (after - before) / 18;
+  }
+
+  double _clawdTerrainSpeed(double x, double direction) {
+    final slope = _clawdSlope(x, direction);
+    // Uphill is slower; a downward slope permits a slightly faster gait.
+    return slope < 0
+        ? (1 / (1 - slope * 1.65)).clamp(.36, 1.0)
+        : (1 + slope * .22).clamp(1.0, 1.22);
+  }
+
+  bool _walkClawd(_SnowClawdJob job, double target, double dt) {
+    final delta = target - job.x;
+    if (delta.abs() <= .5) {
+      job.x = target;
+      return true;
+    }
+    job.facing = delta.sign;
+    final speed = (delta.abs() < 32 ? 70.0 : 120.0) *
+        _clawdTerrainSpeed(job.x, delta.sign);
+    job.x += delta.sign * math.min(speed * dt, delta.abs());
+    return (target - job.x).abs() <= .5;
+  }
+
+  bool _advanceClawd(double dt) {
+    if (_clawdJob == null && _down == null && _drag == null) {
+      _clawdJob = _nextRemoteJob();
+      if (_clawdJob != null) _clawdPending = false;
+    }
+    if (_clawdPending && _clawdJob == null && _down == null && _drag == null) {
+      _clawdPending = false;
+      if (_clawdJob == null) _clawdJob = _chooseClawdJob();
+    }
+    final job = _clawdJob;
+    if (job == null || dt <= 0) return false;
+    if (job.remote && _clawdFrames.isEmpty) {
+      // Never advance an invisible crab while the real sprite is decoding.
+      if (_walkLoadFailed) {
+        _finishCommand(job, 'blocked');
+        _clawdJob = null;
+        return true;
+      }
+      return false;
+    }
+    if (_down != null || _drag != null) {
+      _cancelClawd();
+      return true;
+    }
+    job.time += dt;
+    if (job.finished) {
+      job.finishTime += dt;
+      final nextQueued = widget.scene?._commands.isNotEmpty ?? false;
+      if (job.remote && nextQueued && job.finishTime > 3.0) {
+        final next = _nextRemoteJob(fromX: job.x);
+        if (next != null) {
+          _clawdJob = next;
+          return true;
+        }
+      }
+      if (job.finishTime > job.linger) {
+        if (job.remote) {
+          job.exitX ??= job.x < _size.width / 2 ? -36.0 : _size.width + 36.0;
+          if (!_walkClawd(job, job.exitX!, dt)) return false;
+        }
+        _clawdJob = null;
+        return true;
+      }
+      return false;
+    }
+    final dir = job.direction;
+    if (job.carrying) return _continueCarry(job, dt);
+    if (job.throwing case final thrown?) {
+      if (thrown.deposited) {
+        job.finished = true;
+        _finishCommand(job, 'done');
+        return true;
+      }
+      return false;
+    }
+    if ((job.kind == '起名' || job.kind == '搞破坏') && job.specialTarget != null) {
+      final target = job.specialTarget!;
+      if (!_piles.contains(target)) {
+        _finishCommand(job, 'missing');
+        _cancelClawd();
+        return true;
+      }
+      if (job.kind == '搞破坏' && target.name != null) {
+        _finishCommand(job, 'blocked');
+        _cancelClawd();
+        return true;
+      }
+      final contact = (target.x - dir * (target.widest + 12))
+          .clamp(16.0, _size.width - 16)
+          .toDouble();
+      if (!_walkClawd(job, contact, dt)) return false;
+      job.facing = dir;
+      job.rolling = true;
+      job.digTime += dt;
+      if (job.kind == '起名' && job.digTime >= .8) {
+        target.name = job.newName;
+        job.finished = true;
+        _finishCommand(job, 'done');
+        return true;
+      }
+      if (job.kind == '搞破坏' && job.digTime >= 1.6) {
+        _shatterStack(target);
+        job.finished = true;
+        _finishCommand(job, 'done');
+        return true;
+      }
+      return true;
+    }
+    if (job.digTarget case final target?) {
+      if (!_piles.contains(target)) {
+        _finishCommand(job, 'missing');
+        _cancelClawd();
+        return true;
+      }
+      final contact = (target.x - dir * (target.widest + 10)).clamp(
+        16.0,
+        _size.width - 16,
+      );
+      if (!_walkClawd(job, contact.toDouble(), dt)) return false;
+      job.facing = dir;
+      if (!job.rolling) {
+        job.digRate = math.max(
+          .8,
+          (_cover.visibleDepthAt(target.x, _size.width) + 1.2) / 4.5,
+        );
+        job.rolling = true;
+      }
+      job.digTime += dt;
+      // Spread excavation over several shovelling strokes; never clear the
+      // whole snowbank in a single blink, even if it is only lightly covered.
+      _sweeps.removeWhere((s) => _elapsed - s.start > 320);
+      if (_sweeps.isEmpty || _elapsed - _sweeps.last.start > 100) {
+        _sweeps.add(
+          _SnowSweep(
+            Offset(target.x, _ground - _snowHeight(target.x)),
+            -dir,
+            _elapsed,
+          ),
+        );
+      }
+      _cover.excavate(target.x, target.widest, _size.width, job.digRate * dt);
+      _settleSupports();
+      if (job.digTime >= 4.5 &&
+          _cover.visibleDepthAt(target.x, _size.width) < .7) {
+        job.finished = true;
+        _finishCommand(job, 'done');
+      }
+      return true;
+    }
+    final ball = job.ball;
+    if (!job.rolling) {
+      final contact = job.start - dir * ((ball?.radii.first ?? 7) + 16);
+      if (job.remote) {
+        if (!_walkClawd(job, contact, dt)) return false;
+        job.facing = dir;
+      } else {
+        job.x += dir * math.min(56 * dt, (contact - job.x).abs());
+        if ((job.x - contact).abs() > .5) return false;
+      }
+      job.rolling = true;
+      if (ball == null) {
+        final p = _SnowPile(job.start, [7], support: _newSupport(job.start, 7));
+        job.ball = p;
+        _piles.add(p);
+      }
+      return true;
+    }
+    if (ball == null || !_piles.contains(ball) || ball.radii.length != 1) {
+      _cancelClawd();
+      return true;
+    }
+    final from = ball.x;
+    final travel = math.min(
+      (job.remote ? 18 * _clawdTerrainSpeed(job.x, dir) : 28) * dt,
+      (job.end - from).abs(),
+    );
+    final x = from + dir * travel;
+    // Never bulldoze other balls or trigger the player's destructive physics.
+    final maxR = math.max(ball.radii.first, math.min(15.0, _maxRadius));
+    if ((job.end - from).abs() < .1 ||
+        _piles.any((p) => p != ball && (p.x - x).abs() < p.widest + maxR + 3)) {
+      if (job.kind == '搬上堆' || job.kind == '搬过去挨着堆') {
+        _beginCarry(job, ball);
+        return true;
+      }
+      if (job.kind == '打雪仗') {
+        if (_throwSnowball(job, ball)) return true;
+        job.finished = true;
+        _finishCommand(job, 'blocked');
+        return true;
+      }
+      if (job.kind == '挨着堆') {
+        // The first rolled ball becomes the new base. Walk back and roll a
+        // second real ball to it instead of making a snowman pop into being.
+        final anchor = job.specialTarget;
+        final next = anchor != null &&
+                _piles.contains(anchor) &&
+                (ball.x - job.end).abs() < 8
+            ? _stackOrCarry(ball)
+            : null;
+        if (next != null) {
+          next.remote = true;
+          next.x = job.x;
+          next.facing = job.facing;
+          next.commandId = job.commandId;
+          job.commandId = null;
+          _clawdJob = next;
+          return true;
+        }
+        job.finished = true;
+        _finishCommand(job, 'blocked');
+        return true;
+      }
+      final target = job.stackTarget;
+      bool stacked = false;
+      if (target != null &&
+          _piles.contains(target) &&
+          target.radii.length < 3 &&
+          (target.x - ball.x).abs() <= 65) {
+        final prev = target.radii.last;
+        final room = (target.top(_pileGround(target)) + 2) / 2;
+        final fitted = math.min(room, ball.radii.first.clamp(prev * .82, prev));
+        if (fitted >= 4) {
+          target.landingFrom = Offset(
+            ball.x,
+            _pileGround(ball) - ball.radii.first,
+          );
+          target.landingRadiusFrom = ball.radii.first;
+          target.landedAt = _elapsed;
+          target.landingDuration = job.remote ? 1050 : _SnowPile.settleMs;
+          target.radii.add(fitted);
+          _piles.remove(ball);
+          stacked = true;
+        }
+      }
+      job.finished = true;
+      _finishCommand(job, target == null || stacked ? 'done' : 'blocked');
+      return true;
+    }
+    final gathered = _cover.collect(from, x, ball.radii.first, _size.width);
+    final growth = math.min(1.10, math.pow(gathered, .75).toDouble());
+    final radius = ball.radii.first;
+    ball.radii[0] = math.max(
+      radius,
+      math.min(math.min(15.0, _maxRadius), radius + travel * .22 * growth),
+    );
+    ball.rollAngle += travel * dir / ball.radii.first;
+    ball.x = x;
+    ball.support = _newSupport(x, ball.radii.first);
+    job.x = x - dir * (ball.radii.first + 16);
+    _settleSupports();
+    return false;
+  }
+
   void _touchBegin(PointerDownEvent event) {
+    if (_clawdJob != null || _clawdPending) setState(_cancelClawd);
     if (_touchPointer != null) return;
     _touchHold?.cancel();
     _touchBrush = _touchRollReady = false;
@@ -606,7 +1688,7 @@ class _SnowPlaygroundState extends State<SnowPlayground>
     return best;
   }
 
-  // A clearly larger ball gently placed over a small,
+  // Simulation: a clearly larger ball gently placed over a small,
   // independent base may crumble at contact. This narrow scenario is based
   // on the observed low, centered placement; its numerical bounds are OUR
   // approximation, not a claim about the original implementation.
@@ -717,6 +1799,7 @@ class _SnowPlaygroundState extends State<SnowPlayground>
   void _merge(_SnowPile pile, Offset origin) {
     pile.landingFrom = origin;
     pile.landedAt = _elapsed;
+    pile.landingDuration = _SnowPile.settleMs;
     pile.landingRadiusFrom = _radius;
     // A tiny snowball is sculpted into a proportionate new section when seated.
     // Keep normal-sized balls unchanged; do not grow beyond the available field.
@@ -728,7 +1811,7 @@ class _SnowPlaygroundState extends State<SnowPlayground>
   // Stop a rolling ball at contact with the neighbouring base. It never
   // automatically jumps onto a pile; the pointer must lift it and release above.
   // Loose snowballs transfer horizontal movement at contact. Stacks remain
-  // anchored; destructive collision thresholds of the reference are approximate.
+  // anchored; destructive collision thresholds of the reference are unknown.
   void _shiftLoose(_SnowPile pile, double desired, [Set<_SnowPile>? visited]) {
     if (!_piles.contains(pile) || pile.radii.length != 1) return;
     visited ??= <_SnowPile>{};
@@ -822,6 +1905,8 @@ class _SnowPlaygroundState extends State<SnowPlayground>
   @override
   void initState() {
     super.initState();
+    if (widget.scene?.remoteReady == true) unawaited(_loadClawdFrames());
+    if (widget.clawdCue case final cue?) _clawdSeen.add(cue);
     if (widget.scene case final scene?) {
       if (scene._pausedAt case final paused?) {
         final seconds = DateTime.now().difference(paused).inMilliseconds / 1000;
@@ -857,6 +1942,13 @@ class _SnowPlaygroundState extends State<SnowPlayground>
             }
           }
           changed = _piles.length != length;
+          changed = _advanceClawd(dt) || changed;
+          if (widget.scene case final scene?) {
+            scene.editing = _down != null ||
+                _drag != null ||
+                (_clawdJob != null && !_clawdJob!.finished) ||
+                _impacts.any((i) => !i.deposited);
+          }
           for (final impact in List<_SnowImpact>.of(_impacts)) {
             if (!impact.deposited && now - impact.start >= impact.duration) {
               impact.deposited = true;
@@ -897,7 +1989,12 @@ class _SnowPlaygroundState extends State<SnowPlayground>
 
   @override
   void dispose() {
-    if (widget.scene case final scene? when scene.open) {
+    _restoreCarriedBall(_clawdJob);
+    _finishCommand(_clawdJob, 'cancelled');
+    if (widget.scene case final scene?) {
+      scene.editing = false;
+    }
+    if (widget.scene case final scene? when scene.open || scene.remoteReady) {
       // Finish unresolved impacts into powder, restore a lifted ball, and
       // discard only transient animation timestamps before switching chats.
       _restorePick();
@@ -920,6 +2017,14 @@ class _SnowPlaygroundState extends State<SnowPlayground>
       scene._pausedAt = DateTime.now();
     }
     _touchHold?.cancel();
+    for (final frame in _clawdFrames) {
+      frame.dispose();
+    }
+    _clawdFrames.clear();
+    for (final frame in _digFrames) {
+      frame.dispose();
+    }
+    _digFrames.clear();
     _flakes.dispose();
     super.dispose();
   }
@@ -1246,6 +2351,7 @@ class _SnowPlaygroundState extends State<SnowPlayground>
                   key: const ValueKey('snow-reset'),
                   tooltip: '清空雪人',
                   onPressed: () => setState(() {
+                    _cancelClawd();
                     _piles.clear();
                     _hoverEntries.clear();
                     _bursts.clear();
@@ -1371,6 +2477,9 @@ class _SnowPlaygroundState extends State<SnowPlayground>
                                   impacts: List.of(_impacts),
                                   sweeps: List.of(_sweeps),
                                   elapsed: () => _elapsed,
+                                  clawd: () => _clawdJob,
+                                  clawdFrames: _clawdFrames,
+                                  digFrames: _digFrames,
                                   reducedMotion: MediaQuery.disableAnimationsOf(
                                     context,
                                   ),
@@ -1439,7 +2548,9 @@ class _SnowImpact {
     this.start,
     this.duration, {
     this.crushTarget,
+    this.arcHeight = 0,
   });
+  final double arcHeight;
   final _SnowPile? crushTarget;
   final Offset from, end;
   final double radius, rotation;
@@ -1562,6 +2673,36 @@ class _SnowfallPainter extends CustomPainter {
       oldDelegate.dark != dark;
 }
 
+/// Four equal-length, pixel-aligned legs. Walking bends each leg sideways
+/// instead of shortening either pair; the soles stay aligned to the terrain.
+List<List<Rect>> snowClawdLegs(
+  int frame, {
+  bool still = false,
+  int rootShift = 0,
+}) {
+  final stride = still ? 0 : const [0, 1, 2, 0, -1, -2][frame % 6];
+  return [
+    for (var i = 0; i < 4; i++)
+      [
+        Rect.fromLTWH(
+          const [28.0, 36.0, 52.0, 60.0][i] - 46 + rootShift,
+          -8,
+          4,
+          4,
+        ),
+        Rect.fromLTWH(
+          const [28.0, 36.0, 52.0, 60.0][i] -
+              46 +
+              rootShift +
+              (i.isEven ? stride : -stride),
+          -4,
+          4,
+          4,
+        ),
+      ],
+  ];
+}
+
 class _SnowPainter extends CustomPainter {
   _SnowPainter(
     this.piles,
@@ -1577,6 +2718,9 @@ class _SnowPainter extends CustomPainter {
     required this.impacts,
     required this.sweeps,
     required this.elapsed,
+    required this.clawd,
+    required this.clawdFrames,
+    required this.digFrames,
     required this.reducedMotion,
     required this.dark,
   }) : super(repaint: Listenable.merge([snow, pointer]));
@@ -1592,6 +2736,8 @@ class _SnowPainter extends CustomPainter {
   final List<_SnowImpact> impacts;
   final List<_SnowSweep> sweeps;
   final int Function() elapsed;
+  final _SnowClawdJob? Function() clawd;
+  final List<ui.Image> clawdFrames, digFrames;
   final bool reducedMotion, dark;
 
   // A single snow material for loose balls, snowmen and accumulated powder.
@@ -1630,8 +2776,7 @@ class _SnowPainter extends CustomPainter {
     final pts = <Offset>[];
     for (var i = 0; i < 32; i++) {
       final a = i / 32 * math.pi * 2;
-      final rr =
-          r *
+      final rr = r *
           (1 +
               .021 * math.sin(3 * a + angle + .6) +
               .010 * math.sin(5 * a - angle * .8) +
@@ -1705,6 +2850,91 @@ class _SnowPainter extends CustomPainter {
     c.restore();
   }
 
+  double terrainFootY(Size size, double x) =>
+      _snowTerrainY(cover, piles, x, size.width, size.height - 3) - .7;
+
+  // The original runway's coral pixel-art body, eyes and four walking legs.
+  // Keep the sprite's feet on the real snow surface and mirror with travel.
+  void _paintClawd(Canvas c, Size size, _SnowClawdJob job) {
+    if (clawdFrames.isEmpty) return;
+    final x = job.remote
+        ? job.x
+        : job.x.clamp(16.0, math.max(16.0, size.width - 16)).toDouble();
+    final ground = size.height - 3;
+    final feet = job.remote
+        ? terrainFootY(size, x)
+        : ground -
+            math.max(
+              0,
+              cover.visibleDepthAt(x, size.width) * _bankScale(x) - 1.8,
+            );
+    final before = _snowTerrainY(cover, piles, x - 10, size.width, ground);
+    final after = _snowTerrainY(cover, piles, x + 10, size.width, ground);
+    final pitch = job.remote
+        ? math.atan2(after - before, 20).clamp(-.42, .42).toDouble()
+        : 0.0;
+    final shovelling = (job.digTarget != null || job.kind == '搞破坏') &&
+        job.rolling &&
+        !job.finished &&
+        digFrames.isNotEmpty;
+    final frames = shovelling ? digFrames : clawdFrames;
+    final still = (job.finished && job.exitX == null) || reducedMotion;
+    final index = still
+        ? 0
+        : (job.time / (job.remote ? .115 : .084)).floor() % frames.length;
+    final frame = frames[index];
+    final fade = job.finished && !job.remote
+        ? (job.linger - job.finishTime).clamp(0.0, .35) / .35
+        : 1.0;
+    const scale = 60.0 / 92.0;
+    c.save();
+    if (job.remote)
+      c.clipRect(Rect.fromLTRB(0, -220, size.width, size.height + 52));
+    c.translate(x, feet.toDouble());
+    c.rotate(pitch);
+    c.scale(job.facing * scale, scale);
+    final spritePaint = Paint()
+      ..filterQuality = FilterQuality.none
+      ..isAntiAlias = false
+      ..color = Colors.white.withValues(alpha: fade);
+    if (shovelling) {
+      // Preserve the original broom, mouth, eyes and shell. Mask only the
+      // old uneven feet, then use equal legs at their original pivots.
+      final mask = Path()
+        ..fillType = PathFillType.evenOdd
+        ..addRect(const Rect.fromLTRB(-46, -84, 46, 8))
+        ..addRect(const Rect.fromLTRB(-20, -8, 23, 8));
+      c.save();
+      c.clipPath(mask, doAntiAlias: false);
+      c.drawImage(frame, const Offset(-46, -84), spritePaint);
+      c.restore();
+    } else {
+      // The source gait alternates 3- and 8-pixel legs. Crop them at the
+      // shell, retain every original body pixel, and draw a true four-leg gait.
+      final bottom = index % 3 == 0 ? 76.0 : 74.0;
+      c.drawImageRect(
+        frame,
+        Rect.fromLTWH(0, 0, 92, bottom),
+        Rect.fromLTWH(-46, -8 - bottom, 92, bottom),
+        spritePaint,
+      );
+    }
+    final rootShift =
+        shovelling ? const [0, 0, 1, 1, 2, 2, 3, 3, 3, 2, 2, 1][index % 12] : 0;
+    final legs = snowClawdLegs(
+      index,
+      still: still || shovelling,
+      rootShift: rootShift,
+    );
+    final legPaint = Paint()
+      ..isAntiAlias = false
+      ..color = const Color(0xffde886d).withValues(alpha: fade);
+    for (final leg in legs) {
+      for (final segment in leg) c.drawRect(segment, legPaint);
+    }
+    c.restore();
+  }
+
   void _face(Canvas c, Offset p, double r, _SnowPile pile, Offset? gaze) {
     final d = gaze == null ? Offset(32, -4) : gaze - p;
     final yaw = (d.dx / 86).clamp(-.94, .94).toDouble();
@@ -1762,11 +2992,19 @@ class _SnowPainter extends CustomPainter {
       ..color = const Color(0xff514742)
       ..strokeWidth = math.max(1.05, r * .080)
       ..strokeCap = StrokeCap.round;
+    final fork = Paint()
+      ..color = twig.color
+      ..strokeWidth = math.max(.8, r * .063)
+      ..strokeCap = StrokeCap.round;
     for (final side in [-1, 1]) {
-      final elbow = p + Offset(side * r * 1.13, -r * .17);
-      c.drawLine(p + Offset(side * r * .70, -r * .01), elbow, twig);
-      c.drawLine(elbow, elbow + Offset(side * r * .23, -r * .20), twig);
-      c.drawLine(elbow, elbow + Offset(side * r * .02, -r * .24), twig);
+      // A little more exposed branch past the snowy body, with a slender
+      // upward fork rather than two short stubs at the edge of the ball.
+      final root = p + Offset(side * r * .70, r * .035);
+      final elbow = p + Offset(side * r * 1.27, -r * .19);
+      final tip = p + Offset(side * r * 1.62, -r * .49);
+      c.drawLine(root, elbow, twig);
+      c.drawLine(elbow, tip, fork);
+      c.drawLine(elbow, p + Offset(side * r * 1.29, -r * .56), fork);
     }
   }
 
@@ -1878,34 +3116,11 @@ class _SnowPainter extends CustomPainter {
     final ridge = <Offset>[];
     final samples = (size.width / 3).ceil();
     final cornerRadius = math.min(25.0, size.width / 4);
-    double cornerDrop(double x) {
-      final distance = math.min(x, size.width - x).clamp(0.0, cornerRadius);
-      final dx = cornerRadius - distance;
-      return cornerRadius -
-          math.sqrt(math.max(0.0, cornerRadius * cornerRadius - dx * dx));
-    }
-
+    double cornerDrop(double x) => _snowCornerDrop(x, size.width);
     for (var i = 0; i <= samples; i++) {
-      // Sample both actual endpoints. The old three-pixel stepping could stop
-      // before the right edge and leave a visibly chopped-off vertical seam.
       final xx = size.width * i / samples;
-      double mound = 0;
-      for (final p in piles) {
-        final d = (xx - p.x).abs() / math.max(10, p.radii.first * 1.8);
-        if (d < 1) mound = math.max(mound, (1 - d * d) * p.radii.first * .24);
-      }
-      final depth = cover.visibleDepthAt(xx, size.width);
-      // Rounded, uneven drifts accumulated on top of the input border; depleted
-      // patches are very thin and grow gradually as the scene snows.
-      final bank = depth * _bankScale(xx) + mound * .7;
-      final capWidth = (14.0 + bank * .35).clamp(14.0, 34.0);
-      final u = (math.min(xx, size.width - xx) / capWidth).clamp(0.0, 1.0);
-      // A soft, domed snowcap rather than the old straight triangular taper.
-      // Vertical tangent at the tip and horizontal tangent at the shoulder.
-      final edge = math.sqrt(1 - math.pow(1 - u, 2));
-      final tip = math.min(2.5, bank * .18);
       ridge.add(
-        Offset(xx, ground + .8 + cornerDrop(xx) - tip - (bank - tip) * edge),
+        Offset(xx, _snowTerrainY(cover, piles, xx, size.width, ground)),
       );
     }
     final path = Path()..moveTo(ridge.first.dx, ridge.first.dy);
@@ -1963,7 +3178,10 @@ class _SnowPainter extends CustomPainter {
       final centers = <Offset>[];
       final t = reducedMotion || pile.landingFrom == null
           ? 1.0
-          : ((elapsed() - pile.landedAt) / _SnowPile.settleMs).clamp(0.0, 1.0);
+          : ((elapsed() - pile.landedAt) / pile.landingDuration).clamp(
+              0.0,
+              1.0,
+            );
       final settled = t >= 1;
       for (var i = 0; i < pile.radii.length; i++) {
         final r = pile.radii[i];
@@ -2014,7 +3232,7 @@ class _SnowPainter extends CustomPainter {
         if (j == 2 &&
             settled &&
             (reducedMotion ||
-                elapsed() - pile.landedAt >= _SnowPile.settleMs + 105)) {
+                elapsed() - pile.landedAt >= pile.landingDuration + 105)) {
           _scarf(
             canvas,
             centers[j],
@@ -2024,6 +3242,38 @@ class _SnowPainter extends CustomPainter {
           );
         }
         _face(canvas, centers[j], pile.radii[j], pile, gaze);
+      }
+      if (pile.name case final name? when settled && centers.isNotEmpty) {
+        final head = centers.last;
+        final top = head.dy - pile.radii.last;
+        if (top <
+            _snowTerrainY(cover, piles, head.dx, size.width, ground) - 6) {
+          final label = TextPainter(
+            text: TextSpan(
+              text: name,
+              style: TextStyle(
+                fontSize: 11,
+                fontFamily: 'serif',
+                color: dark ? const Color(0xffe8d8cf) : const Color(0xff655569),
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            textDirection: TextDirection.ltr,
+            maxLines: 1,
+            ellipsis: '…',
+          )..layout(maxWidth: 100);
+          label.paint(
+            canvas,
+            Offset(
+              (head.dx - label.width / 2).clamp(
+                0.0,
+                math.max(0, size.width - label.width),
+              ),
+              top - label.height - 4,
+            ),
+          );
+          label.dispose();
+        }
       }
     }
     if (!dark) {
@@ -2096,6 +3346,13 @@ class _SnowPainter extends CustomPainter {
           ..style = PaintingStyle.stroke,
       );
     }
+    if (clawd() case final job?) {
+      _paintClawd(canvas, size, job);
+      if (job.carrying && job.carryPos != null && job.ball != null) {
+        final pos = job.carryPos!;
+        _ball(canvas, pos, job.ball!.radii.first, angle: job.ball!.rollAngle);
+      }
+    }
     if (drag case final p?) _ball(canvas, p, radius, angle: rotation);
     if (!reducedMotion) {
       for (final sweep in sweeps) {
@@ -2133,7 +3390,10 @@ class _SnowPainter extends CustomPainter {
           1.0,
         );
         if (!impact.deposited && t < 1) {
-          final pos = Offset.lerp(impact.from, impact.end, t * t)!;
+          final pos = impact.arcHeight > 0
+              ? Offset.lerp(impact.from, impact.end, t)! +
+                  Offset(0, -impact.arcHeight * math.sin(math.pi * t))
+              : Offset.lerp(impact.from, impact.end, t * t)!;
           _ball(canvas, pos, impact.radius, angle: impact.rotation + t * .4);
         }
       }
